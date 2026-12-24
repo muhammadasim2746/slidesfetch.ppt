@@ -115,6 +115,26 @@ def parse_selected(raw, slide_count=None):
     return picked
 
 
+@app.route("/api/fetch", methods=["POST"])
+def fetch():
+    """Deck metadata for slidesfetch.com (Hostinger IP blocked by
+    SlideShare live 25 Dec 2026, so the site falls back to fetching
+    the deck through this service). Returns title/author/count and
+    hd/mid/sd/thumb image URL lists; the site builds files itself."""
+    if rate_limited(request.remote_addr):
+        return jsonify(error="Too many requests. Wait a few minutes."), 429
+    url = (request.get_json(silent=True) or {}).get("url", "")
+    try:
+        deck = downloader.fetch_deck(url)
+    except downloader.DeckError as e:
+        return jsonify(error=str(e)), 400
+    return jsonify(title=deck["title"], author=deck["author"],
+                   slide_count=deck["slide_count"],
+                   hd_urls=deck["hd_urls"], mid_urls=deck["mid_urls"],
+                   sd_urls=deck["sd_urls"],
+                   thumb_urls=deck["thumb_urls"])
+
+
 @app.route("/api/preview", methods=["POST"])
 def preview():
     if rate_limited(request.remote_addr):
@@ -154,7 +174,7 @@ def download():
                 "Invalid slide selection. Tick the slides you want "
                 "and try again.")
         urls = deck["hd_urls"] if quality == "hd" else deck["sd_urls"]
-        fallback = deck["sd_urls"]
+        fallback = deck["mid_urls"] if quality == "hd" else deck["sd_urls"]
         if selected is not None:
             urls = [urls[i] for i in selected]
             fallback = [fallback[i] for i in selected]
