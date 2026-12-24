@@ -8,8 +8,10 @@ How it works:
    images, and assemble PDF / PPTX / ZIP from them.
 Only public decks work. Private/login-only decks expose no slide images.
 """
+import html as _html
 import io
 import re
+from urllib.parse import urlparse
 import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +22,24 @@ from PIL import Image
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 IMG_RE = re.compile(
-    r"https://image\.slidesharecdn\.com/([^/\"'\\ ]+)/(\d+)/([^/\"'\\ ]+?)-(\d+)-(\d+)\.jpg")
+    r"(?:https?:)?//image\.slidesharecdn\.com/([^/\"'\\ ]+)/(\d+)/"
+    r"([^/\"'\\ ]+?)-(\d+)-(\d+)\.jpg")
+# Full browser-like headers: SlideShare serves a stripped no-slides page
+# to bare datacenter requests (seen live 25 Dec 2026 from Hostinger).
+PAGE_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,"
+              "image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "Upgrade-Insecure-Requests": "1",
+}
+MAX_SLIDES = 200
 TITLE_RE = re.compile(r'<meta property="og:title" content="([^"]+)"')
 AUTHOR_RE = re.compile(r'"author"\s*:\s*"([^"]+)"')
 
@@ -29,51 +48,133 @@ class DeckError(Exception):
     pass
 
 
-def fetch_deck(url):
-    """Return dict: title, author, slide_count, image_urls (HD), thumb_urls."""
-    if "slideshare.net" not in url:
-        raise DeckError("Not a SlideShare presentation link.")
-    url = url.replace("m.slideshare.net", "www.slideshare.net").strip()
-    try:
-        r = requests.get(url, headers={"User-Agent": UA}, timeout=25)
-    except requests.RequestException:
-        raise DeckError("Could not reach SlideShare. Try again in a few minutes.")
-    if r.status_code == 404:
-        raise DeckError("Presentation was not found. Check the link.")
-    if r.status_code != 200:
-        raise DeckError("SlideShare did not return the presentation page.")
-    html = r.text
+def _validate_page_url(url):
+    """Only real slideshare.net presentation pages (SSRF guard)."""
+    url = (url or "").strip()
+    if not url or len(url) > 2000:
+        raise DeckError("Please paste a SlideShare presentation link.")
+    if not re.match(r"https?://", url, re.I):
+        url = "https://" + url
+    p = urlparse(url)
+    host = (p.hostname or "").lower()
+    if host != "slideshare.net" and not host.endswith(".slideshare.net"):
+        raise DeckError("That is not a SlideShare link. Copy the link "
+                        "from the presentation page on slideshare.net.")
+    segments = [seg for seg in p.path.split("/") if seg]
+    blocked = {"search", "profile", "login", "signup", "upload",
+               "explore", "categories", "tag", "tags"}
+    if len(segments) < 2 or segments[0].lower() in blocked:
+        raise DeckError("That link is not a presentation page. Open the "
+                        "presentation on SlideShare and copy its link.")
+    if host in ("m.slideshare.net", "slideshare.net"):
+        host = "www.slideshare.net"
+    return "https://" + host + "/" + "/".join(segments)
 
-    matches = IMG_RE.findall(html)
+
+def _fetch_page(url):
+    """Return page HTML or None; never follows off slideshare.net."""
+    for _ in range(6):
+        try:
+            r = requests.get(url, headers=PAGE_HEADERS, timeout=25,
+                             allow_redirects=False)
+        except requests.RequestException:
+            return None
+        if r.status_code in (301, 302, 303, 307, 308):
+            nxt = r.headers.get("Location", "").strip()
+            if nxt.startswith("/"):
+                nxt = "https://" + urlparse(url).hostname + nxt
+            host = (urlparse(nxt).hostname or "").lower()
+            if not nxt.lower().startswith("https://") or not (
+                    host == "slideshare.net"
+                    or host.endswith(".slideshare.net")):
+                return None
+            url = nxt
+            continue
+        if r.status_code != 200:
+            return None
+        return r.text[:6 * 1024 * 1024]
+    return None
+
+
+def _extract_matches(page):
+    norm = _html.unescape(page)
+    for esc, plain in ((r"\/", "/"), (r"\u002F", "/"),
+                       (r"\u002f", "/"), (r"\u0026", "&")):
+        norm = norm.replace(esc, plain)
+    return IMG_RE.findall(norm)
+
+
+def fetch_deck(url):
+    """Return dict: title, author, slide_count, hd/mid/sd/thumb urls.
+
+    Tries the presentation page first, then the embed page, then
+    regional hosts -- SlideShare sometimes serves a stripped
+    no-slides page to datacenter IPs (Hostinger blocked live
+    25 Dec 2026), and the other routes carry the same deck images.
+    This service is the fetch fallback for the Hostinger site.
+    """
+    url = _validate_page_url(url)
+    path = urlparse(url).path
+    attempts = [url]
+    m = re.search(r"/(\d+)/?$", path)
+    if m:
+        attempts.append(
+            "https://www.slideshare.net/slideshow/embed_code/" + m.group(1))
+    for cc in ("de", "es", "pt", "fr"):
+        attempts.append(f"https://{cc}.slideshare.net{path}")
+
+    page, matches = "", []
+    for attempt in attempts:
+        body = _fetch_page(attempt)
+        if not body:
+            continue
+        if not page:
+            page = body
+        found = _extract_matches(body)
+        if found:
+            matches = found
+            if 'property="og:title"' not in page:
+                page = body
+            break
     if not matches:
         raise DeckError(
-            "Could not find any slides. The presentation may be private "
-            "or login-only — those cannot be downloaded.")
+            "Could not find any slides. Check the link \u2014 private or "
+            "login-only presentations cannot be downloaded.")
 
     # The deck's own images share one folder; pick the most common one.
     from collections import Counter
     folder = Counter(m[0] for m in matches).most_common(1)[0][0]
     own = [m for m in matches if m[0] == folder]
     title_slug = Counter(m[2] for m in own).most_common(1)[0][0]
-    slide_numbers = sorted({int(m[3]) for m in own})
-    count = max(slide_numbers)
+    count = max(int(m[3]) for m in own)
+    if count == 1:
+        ts = re.search(r'"totalSlides"\s*:\s*(\d+)', page)
+        if ts:
+            count = max(count, int(ts.group(1)))
+    if count < 1:
+        raise DeckError("Could not find any slides in that presentation.")
+    if count > MAX_SLIDES:
+        raise DeckError(f"That presentation has {count} slides, which is "
+                        f"over our {MAX_SLIDES}-slide limit for one download.")
 
     def img_url(n, width):
         quality = 75 if width >= 1024 else 85
         return (f"https://image.slidesharecdn.com/{folder}/{quality}/"
                 f"{title_slug}-{n}-{width}.jpg")
 
-    title_m = TITLE_RE.search(html)
-    author_m = AUTHOR_RE.search(html)
+    title_m = TITLE_RE.search(page)
+    author_m = AUTHOR_RE.search(page)
     return {
-        "title": title_m.group(1) if title_m else title_slug.replace("-", " "),
-        "author": author_m.group(1) if author_m else "",
+        "title": (_html.unescape(title_m.group(1)).strip() if title_m
+                  else title_slug.replace("-", " ")),
+        "author": author_m.group(1).strip() if author_m else "",
         "slide_count": count,
         "hd_urls": [img_url(n, 2048) for n in range(1, count + 1)],
-        "sd_urls": [img_url(n, 1024) for n in range(1, count + 1)],
+        # 1024 missing on newer decks (verified 22 Dec 2026); 638 is SD.
+        "mid_urls": [img_url(n, 1024) for n in range(1, count + 1)],
+        "sd_urls": [img_url(n, 638) for n in range(1, count + 1)],
         "thumb_urls": [img_url(n, 320) for n in range(1, count + 1)],
     }
-
 
 def download_images(urls, fallback_urls=None):
     """Download images in parallel; fall back per-slide if HD missing."""
